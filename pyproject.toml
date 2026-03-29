@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deglc-pp"
+version = "0.1.0"
+description = "DEGLC++: Differentiable Multi-Granular Communication Routing for Multi-Agent LLMs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "DEGLC++ Authors"}]
+dependencies = [
+    "torch>=2.3.0",
+    "transformers>=4.44.0",
+    "accelerate>=0.33.0",
+    "peft>=0.12.0",
+    "datasets>=2.20.0",
+    "trl>=0.9.0",
+    "bitsandbytes>=0.43.0",
+    "sentencepiece",
+    "protobuf",
+    "wandb",
+    "numpy",
+    "scipy",
+    "pandas",
+    "matplotlib",
+    "seaborn",
+    "tabulate",
+    "pyyaml",
+    "omegaconf",
+    "hydra-core",
+    "tqdm",
+    "jsonlines",
+    "rich",
+    "click",
+    "einops",
+    "deepspeed",
+]
+
+[tool.setuptools.packages.find]
+include = ["deglc_pp*"]
+
+[tool.black]
+line-length = 100
+
+[tool.isort]
+profile = "black"
+line_length = 100

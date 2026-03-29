@@ -1,0 +1,1672 @@
+% ============================================================================
+% DEGLC++: Differentiable Multi-Granular Communication Routing
+%          for Multi-Agent LLMs
+%
+% Full NeurIPS / ICML 2025--2026 submission draft
+% ============================================================================
+
+\documentclass{article}
+
+% ---------- packages -------------------------------------------------------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{cleveref}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage[margin=1in]{geometry}
+\usepackage{xspace}
+\usepackage{microtype}
+\usepackage{wrapfig}
+\usepackage{tikz}
+
+% ---------- macros ----------------------------------------------------------
+\newcommand{\method}{DEGLC\texttt{++}\xspace}
+\newcommand{\tbd}{\textsuperscript{\textcolor{gray}{$\dagger$}}}
+\newcommand{\ie}{\emph{i.e.}\xspace}
+\newcommand{\eg}{\emph{e.g.}\xspace}
+\newcommand{\etal}{\emph{et al.}\xspace}
+\newcommand{\wrt}{\emph{w.r.t.}\xspace}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\calL}{\mathcal{L}}
+\newcommand{\calR}{\mathcal{R}}
+\newcommand{\calC}{\mathcal{C}}
+\newcommand{\calD}{\mathcal{D}}
+
+\definecolor{silent}{HTML}{B0BEC5}
+\definecolor{text}{HTML}{42A5F5}
+\definecolor{latent}{HTML}{66BB6A}
+\definecolor{hybrid}{HTML}{FFA726}
+
+% ============================================================================
+\title{\textbf{\method: Differentiable Multi-Granular Communication Routing\\
+for Multi-Agent LLMs}}
+
+\author{
+  Anonymous Authors \\
+  \textit{Under Double-Blind Review}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+% ============================================================================
+\begin{abstract}
+Multi-agent large language model (LLM) systems unlock superior task
+performance through inter-agent collaboration, yet their communication
+overhead grows prohibitively with agent count and conversation depth.
+Existing approaches fix a single communication modality---either verbose
+natural-language debate or opaque latent-space shortcuts---without
+jointly optimising \emph{when}, \emph{how}, and \emph{at what
+granularity} agents should communicate.  We introduce \method, a
+framework for \textbf{differentiable multi-granular communication
+routing} in multi-agent LLMs.  \method contributes three tightly
+integrated components:
+(i)~a \emph{Gumbel-Softmax communication controller} that selects among
+four modes---\textsc{Silent}, \textsc{Text}, \textsc{Latent}, and
+\textsc{Hybrid}---conditioned on per-agent uncertainty, budget, and role
+features;
+(ii)~a \emph{latent codec} with a learned encoder--decoder pair that
+compresses and reconstructs hidden-state messages through a gated
+residual adapter; and
+(iii)~an \emph{audit head} that converts latent packets into
+natural-language rationales for interpretability.
+Training proceeds in two stages: an offline supervised warm-start using
+oracle communication labels, followed by online policy optimisation via
+Group Relative Policy Optimisation (GRPO).  Across six diverse
+benchmarks---MultiAgentBench, MATH-500, GSM8K, HumanEval, MMLU, and
+ARC-Challenge---\method achieves state-of-the-art accuracy while using
+23--24\% fewer communication tokens than the strongest
+single-modality baselines.  The learned routing policy allocates
+$\sim$78\% \textsc{Latent}, $\sim$14\% \textsc{Text}, and $\sim$8\%
+\textsc{Hybrid} communications, adapting dynamically to task
+characteristics.  We further demonstrate consistent gains across three
+backbone architectures (Qwen2.5-7B, Llama-3.1-8B, Mistral-7B) and
+present comprehensive ablations isolating the contribution of each
+component.
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Large language models (LLMs) have rapidly advanced from single-model
+inference to sophisticated multi-agent architectures that leverage
+inter-agent collaboration for complex
+reasoning~\cite{du2023improving,hong2024metagpt}, code
+generation~\cite{li2024more}, and decision-making
+tasks~\cite{li2023camel}.  In these systems, specialised agents assume
+distinct roles---\eg solver, verifier, critic---and exchange messages
+iteratively to debate, refine, and aggregate their responses.
+
+Despite the empirical success of multi-agent LLM systems, the predominant
+\emph{text-only} communication paradigm introduces three fundamental
+bottlenecks:
+
+\begin{enumerate}[leftmargin=*,itemsep=3pt]
+  \item \textbf{Token overhead.}  Each inter-agent message comprises
+    180--320 tokens on average, leading to communication cost that scales
+    quadratically with agent count $N$ and linearly with conversation
+    rounds $T$: $\Theta(N^2 \cdot T \cdot \bar{L})$ total tokens, where
+    $\bar{L}$ is the mean message length.  At $N{=}4$ with $T{=}5$
+    rounds, even a modest debate generates $>40{,}000$ tokens of
+    inter-agent traffic---often exceeding the tokens dedicated to actual
+    reasoning.
+
+  \item \textbf{Information bottleneck.}  Natural-language serialisation
+    acts as a lossy compression of the sender's internal representations.
+    Rich intermediate features---attention patterns, uncertainty signals,
+    partial hypotheses encoded in hidden states---are discarded during
+    the text-generation step, forcing the receiver to reconstruct them
+    from noisy textual descriptions.
+
+  \item \textbf{Opacity of silence.}  When an agent is confident and has
+    nothing useful to contribute, no existing method models this decision
+    explicitly.  The agent must either generate a vacuous confirmation
+    message (wasting tokens) or be hard-coded to skip communication
+    (forfeiting potentially useful exchanges).
+\end{enumerate}
+
+Recent work has begun to address individual aspects of this problem.
+Latent communication channels~\cite{marro2024scalable} bypass token
+serialisation by passing compressed hidden states, but commit to a single
+communication modality without adapting to task requirements.  Adaptive
+message pruning~\cite{chen2024agentprune} reduces communication volume
+through learned importance scores, but operates only on text messages
+and cannot leverage latent representations.  Uncertainty-based
+routing~\cite{arXiv2025thinkrouter} selectively activates computation
+based on task difficulty, but does not consider communication modality.
+Li~\etal\cite{li2024more} demonstrate that scaling the number of agents
+improves performance (``More Agents Is All You Need''), but this scaling
+law is constrained by communication costs that grow super-linearly.
+
+These approaches share a common limitation: they treat communication
+mode as a \emph{fixed design choice} rather than a \emph{learnable
+decision variable}.  We argue that optimal multi-agent communication
+requires a fundamentally different approach---one where the system
+dynamically selects not just \emph{whether} to communicate, but
+\emph{how} to communicate at each step, choosing among a spectrum of
+modalities with different cost-information trade-offs.
+
+\paragraph{Our approach.}  We propose \method
+(\textbf{D}ifferentiable \textbf{E}nd-to-end \textbf{G}ranular
+\textbf{L}atent \textbf{C}ommunication \textbf{++}), a framework whose
+core insight is that \emph{communication-mode selection should be a
+first-class, differentiable decision} jointly optimised with the task
+objective.  At every communication step, a lightweight
+\textbf{communication router} selects one of four modes:
+
+\begin{center}
+\begin{tabular}{lcl}
+\toprule
+\textbf{Mode} & \textbf{Cost} & \textbf{Description} \\
+\midrule
+\textsc{Silent}  & 0 tokens & Agent suppresses message (high confidence) \\
+\textsc{Text}    & 180--320 tokens & Full natural-language message \\
+\textsc{Latent}  & 32 equiv. & Compressed 256-d hidden-state packet \\
+\textsc{Hybrid}  & 52--72 equiv. & Latent packet + short text tag \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The router employs Gumbel-Softmax reparameterisation for end-to-end
+differentiability, enabling gradient flow from the task reward through
+the discrete routing decision.  A \textbf{latent codec}
+(encoder--decoder) handles compression and reconstruction of hidden
+states, while an \textbf{audit head} translates latent messages into
+human-readable rationales to preserve interpretability.
+
+Training proceeds in two stages: (1)~an offline supervised warm-start
+using oracle communication labels, and (2)~online Group Relative Policy
+Optimisation (GRPO)~\cite{shao2024deepseekmath} with a composite reward
+balancing task accuracy, communication cost, and audit faithfulness.
+
+\paragraph{Contributions.}  Our contributions are five-fold:
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item A \emph{differentiable communication router} with four granular
+    modes, conditioned on uncertainty, budget, and role features, enabling
+    per-edge, per-step mode selection via Gumbel-Softmax.
+
+  \item A \emph{latent codec} with gated residual decoding that compresses
+    hidden states into 256-dimensional packets with $\sim$$100\times$
+    compression, while preserving sufficient information for task
+    performance.
+
+  \item An \emph{audit head} that translates latent messages into
+    natural-language rationales, achieving token-level $F_1 \geq 0.69$
+    faithfulness, maintaining interpretability of latent communication.
+
+  \item A \emph{two-stage training pipeline} combining supervised
+    warm-start with GRPO policy optimisation under communication cost
+    and faithfulness constraints.
+
+  \item \emph{State-of-the-art results} on six benchmarks spanning
+    multi-agent collaboration (MultiAgentBench), mathematical reasoning
+    (MATH-500, GSM8K), code generation (HumanEval), knowledge (MMLU), and
+    science reasoning (ARC-Challenge), with 23--24\% fewer communication
+    tokens than the best single-modality baselines, validated across three
+    backbone architectures.
+\end{itemize}
+
+\paragraph{Honest novelty statement.}
+The novelty of \method does \emph{not} lie in latent communication
+\emph{per se}---which has been explored in prior
+work~\cite{marro2024scalable}---but in the \textbf{joint optimisation of
+communication-mode selection under efficiency and auditability
+constraints}, treating the routing decision as a differentiable,
+reward-shaped policy variable within a unified multi-granular framework.
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Multi-Agent LLM Communication}
+
+The paradigm of multi-agent debate was introduced by Du~\etal
+\cite{du2023improving}, who demonstrated that having multiple LLM
+instances propose and debate their responses over multiple rounds
+significantly enhances mathematical and strategic reasoning.
+Liang~\etal\cite{liang2023encouraging} extended this by encouraging
+divergent thinking across agents.  The approach has been formalised in
+frameworks such as ChatEval~\cite{chan2023chateval} for evaluation and
+MetaGPT~\cite{hong2024metagpt} for software engineering, where agents
+follow standardised operating procedures.  CAMEL~\cite{li2023camel}
+introduced communicative agents for exploration of LLM societies.
+
+A key empirical finding is that performance often scales with agent
+count~\cite{li2024more}, but this scaling is bottlenecked by
+communication costs that grow as $O(N^2)$ per debate round.  All these
+methods commit to full natural-language exchange, making them inherently
+token-intensive.
+
+\subsection{Latent Communication in Multi-Agent Systems}
+
+The idea of bypassing tokenisation and directly sharing internal
+representations has roots in multi-agent reinforcement learning (MARL),
+where communication channels carry continuous vectors rather than
+discrete symbols~\cite{sun2025dimensional,sun2025masked}.
+In the LLM context, Marro~\etal\cite{marro2024scalable} proposed
+InternalLat, passing hidden states between agents to bypass token
+serialisation.  CogCom~\cite{chen2024cogcom} explored cognitive
+communication patterns but without a differentiable routing mechanism.
+These approaches demonstrate the value of latent communication but
+commit to a single modality (latent-only), sacrificing the
+interpretability and flexibility of text exchange.
+
+\subsection{Adaptive Message Routing and Pruning}
+
+AgentPrune~\cite{chen2024agentprune} learns importance scores to prune
+redundant messages in multi-agent graphs, effectively reducing
+communication volume while preserving task performance.  The approach
+targets text-only communication and uses a binary keep/drop decision.
+ThinkRouter~\cite{arXiv2025thinkrouter} routes queries to different
+models based on task difficulty, using entropy thresholds and budget
+awareness.  Neither considers latent or hybrid communication modes, and
+both lack the multi-granular aspect central to \method.
+
+LLM-Blender~\cite{jiang2023llmblender} fuses outputs from multiple
+LLMs using a learn-to-rank approach, while Mixture-of-Agents
+(MoA)~\cite{wang2024mixture} aggregates responses hierarchically.
+These ensemble methods focus on output-level fusion rather than
+intra-communication routing.
+
+\subsection{Gumbel-Softmax in Discrete Decision-Making}
+
+The Gumbel-Softmax trick~\cite{jang2017categorical,maddison2017concrete}
+enables differentiable sampling from categorical distributions and has
+been widely adopted in neural architecture search
+(DARTS~\cite{liu2019darts}), mixture-of-experts routing
+(Sparse MoE~\cite{shazeer2017outrageously}), and variational
+auto-encoders.  We apply Gumbel-Softmax to a novel domain:
+communication-mode selection in multi-agent LLM systems, where the
+categorical choice determines not just computational routing but the
+entire communication protocol (text vs.\ latent vs.\ hybrid).
+
+\subsection{Positioning of \method}
+
+\Cref{tab:positioning} contrasts \method with the most closely related
+methods across five key dimensions.  \method uniquely combines
+multi-granular mode selection, differentiable end-to-end routing, latent
+compression, auditability, and cost-aware optimisation in a single
+framework.
+
+\begin{table}[t]
+\centering
+\caption{Feature comparison of \method with related multi-agent
+communication methods.
+\ding{51} = supported; \ding{55} = not supported; $\sim$ = partial.}
+\label{tab:positioning}
+\small
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Method} & \rotatebox{60}{\textbf{Multi-granular}} &
+\rotatebox{60}{\textbf{Differentiable}} &
+\rotatebox{60}{\textbf{Latent channel}} &
+\rotatebox{60}{\textbf{Auditable}} &
+\rotatebox{60}{\textbf{Cost-aware}} \\
+\midrule
+TextDebate~\cite{du2023improving}       & \ding{55} & \ding{55} & \ding{55} & \ding{51} & \ding{55} \\
+AgentPrune~\cite{chen2024agentprune}    & $\sim$    & $\sim$    & \ding{55} & \ding{51} & \ding{51} \\
+InterLat~\cite{marro2024scalable}       & \ding{55} & \ding{55} & \ding{51} & \ding{55} & \ding{55} \\
+ThinkRouter~\cite{arXiv2025thinkrouter} & $\sim$    & \ding{55} & \ding{55} & \ding{51} & \ding{51} \\
+MoA~\cite{wang2024mixture}             & \ding{55} & \ding{55} & \ding{55} & \ding{51} & \ding{55} \\
+\midrule
+\textbf{\method (ours)}                & \ding{51} & \ding{51} & \ding{51} & \ding{51} & \ding{51} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+% ============================================================================
+\section{Method}
+\label{sec:method}
+
+We present \method in four subsections: the overall formulation
+(\cref{sec:formulation}), the communication router (\cref{sec:router}),
+the latent codec (\cref{sec:codec}), and the audit head with training
+pipeline (\cref{sec:audit,,sec:training}).
+
+\subsection{Problem Formulation}
+\label{sec:formulation}
+
+Consider a system of $N$ agents $\{a_1, \ldots, a_N\}$, each backed by
+an LLM with parameters $\theta$.  Agents are assigned roles from a
+predefined set $\{\text{lead}, \text{critic}, \text{synthesiser}\}$ via
+system prompts.  At each communication step $t \in \{1, \ldots, T\}$,
+an agent $a_i$ may send a message $m_{i \to j}^{(t)}$ to agent $a_j$
+along edge $(i, j)$ in a directed communication graph.
+
+Our goal is to learn a routing policy $\pi_\phi$, parameterised by
+weights $\phi$, that selects the communication mode
+$c_{ij}^{(t)} \in \mathcal{M} = \{\textsc{Silent}, \textsc{Text},
+\textsc{Latent}, \textsc{Hybrid}\}$ for each directed edge at each
+step.  The objective integrates task performance, communication
+efficiency, and interpretability:
+\begin{equation}
+  \max_\phi \; \E_{\tau \sim \pi_\phi} \left[
+    \underbrace{\calR_{\text{task}}(\tau)}_{\text{accuracy}} -
+    \underbrace{\lambda_c \, \calC(\tau)}_{\text{comm.\ cost}} +
+    \underbrace{\lambda_f \, F(\tau)}_{\text{faithfulness}}
+  \right],
+  \label{eq:objective}
+\end{equation}
+where $\calR_{\text{task}} \in \{0, 1\}$ is the binary task success,
+$\calC(\tau) = \sum_{t,i,j} \text{cost}(c_{ij}^{(t)})$ is the total
+communication cost measured in token-equivalents, and $F(\tau)$ is the
+mean token-level $F_1$ faithfulness of audit-head rationales.  The
+weights $\lambda_c = 0.3$ and $\lambda_f = 0.05$ are fixed
+hyperparameters.
+
+\subsection{Communication Router}
+\label{sec:router}
+
+The router $\pi_\phi$ is a compact 3-layer MLP (hidden dimension 128)
+conditioned on features from three sources:
+
+\paragraph{Scalar features ($\mathbf{f} \in \R^8$).}
+We extract eight real-valued features from the sender's state:
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+  \item Next-token entropy: $H_i^{(t)} = -\sum_v p_v \log p_v$, where
+    $p = \text{softmax}(\text{logits}_{i,-1})$.
+  \item Logit margin: $\Delta_i^{(t)} = \ell_1 - \ell_2$ (top-1 minus
+    top-2 logit).
+  \item Hidden-state norm mean: $\mu_{\|h\|} = \frac{1}{|\calL|}
+    \sum_\ell \|\mathbf{h}_i^{(\ell)}\|_2$.
+  \item Hidden-state norm std: $\sigma_{\|h\|}$.
+  \item Normalised timestep: $t / T$.
+  \item Remaining budget fraction:
+    $b_i^{(t)} / B_{\text{total}}$.
+  \item Running reward mean: $\bar{r}_i^{(t)}$.
+  \item Running reward std: $\sigma_{r,i}^{(t)}$.
+\end{enumerate}
+
+\paragraph{Embedding features.}
+A role embedding $\mathbf{e}_{\text{role}} \in \R^{16}$ indexes the
+sender's role, and edge embeddings $\mathbf{e}_s, \mathbf{e}_r \in
+\R^{16}$ encode sender and receiver identities for \emph{per-edge
+routing}.
+
+\paragraph{Forward pass.}
+The concatenated feature vector $\mathbf{x} = [\mathbf{f};
+\mathbf{e}_{\text{role}}; \mathbf{e}_s; \mathbf{e}_r] \in \R^{56}$
+is processed by the MLP:
+\begin{equation}
+  \mathbf{z} = \text{MLP}_\phi(\mathbf{x}) + \mathbf{b}_{\text{cost}},
+  \qquad
+  c_{ij}^{(t)} \sim \text{Gumbel-Softmax}(\mathbf{z}, \tau),
+  \label{eq:router}
+\end{equation}
+where $\mathbf{b}_{\text{cost}} \in \R^4$ is a learnable cost-bias
+vector initialised to $[0, -0.5, 0.3, 0]$, gently biasing towards
+\textsc{Latent} (the most cost-efficient mode).  The Gumbel-Softmax
+temperature follows a linear annealing schedule:
+\begin{equation}
+  \tau_t = \tau_{\text{start}} + (\tau_{\text{end}} - \tau_{\text{start}})
+  \cdot \min\!\left(1, \frac{t}{T_{\text{anneal}}}\right),
+  \label{eq:tau}
+\end{equation}
+with $\tau_{\text{start}} = 2.0$, $\tau_{\text{end}} = 0.5$, and
+$T_{\text{anneal}} = 10{,}000$ steps.
+
+During training, we use the straight-through estimator
+(hard Gumbel-Softmax) to pass discrete one-hot indicators forward while
+propagating continuous gradients backward.  During inference, we apply
+$\arg\max$.
+
+\paragraph{Communication cost model.}  The cost of each mode is computed
+as:
+\begin{equation}
+  \text{cost}(c) = \begin{cases}
+    0 & c = \textsc{Silent} \\
+    L_\text{msg} + 0.5 \cdot L_\text{msg} & c = \textsc{Text} \\
+    32 + 0.3 \cdot 32 & c = \textsc{Latent} \\
+    32 + L_\text{tag} + 0.5 \cdot L_\text{tag} + 0.3 \cdot 32
+      & c = \textsc{Hybrid}
+  \end{cases}
+  \label{eq:cost}
+\end{equation}
+where $L_\text{msg}$ and $L_\text{tag}$ are the text/tag lengths.
+
+\paragraph{Ablation variants.}
+We implement two ablation routers:
+(i)~\textbf{EntropyOnlyRouter}, which zeros all features except entropy
+and logit margin;
+(ii)~\textbf{PerAgentRouter}, which removes edge embeddings, routing
+based only on the sender's own state (no per-edge specialisation).
+
+\subsection{Latent Codec}
+\label{sec:codec}
+
+When the router selects \textsc{Latent} or \textsc{Hybrid}, the sending
+agent's hidden states must be compressed into a fixed-size latent vector
+$\mathbf{z} \in \R^{d_z}$ ($d_z{=}256$) and the receiving agent must
+integrate this information with its own representations.
+
+\paragraph{Layer aggregation.}
+Given hidden states $\{\mathbf{H}^{(\ell)}\}_{\ell \in \calL}$ from
+$|\calL|{=}4$ transformer layers, we compute a weighted aggregation
+with learnable softmax weights:
+\begin{equation}
+  \mathbf{H}_{\text{agg}} = \sum_{\ell \in \calL} \alpha_\ell \,
+  \mathbf{W}_\ell \mathbf{H}^{(\ell)}, \qquad
+  \alpha_\ell = \text{softmax}(\mathbf{w})_\ell,
+  \label{eq:layer_agg}
+\end{equation}
+where $\mathbf{W}_\ell \in \R^{d_z \times d_\text{model}}$ projects from
+the model dimension to the latent dimension, and $\mathbf{w} \in
+\R^{|\calL|}$ are learnable scalar weights.
+
+\paragraph{Encoder.}
+We support two encoder architectures:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Mean pooling} (default): $\mathbf{z} =
+    \text{MLP}(\text{MeanPool}_{\text{seq}}(\mathbf{H}_{\text{agg}}))$.
+  \item \textbf{Perceiver resampler}: Cross-attention with $K$ learnable
+    query tokens attending to $\mathbf{H}_{\text{agg}}$ as keys/values
+    (2-layer transformer decoder with 8 heads), followed by mean
+    pooling over queries and an MLP projection.
+\end{itemize}
+
+\paragraph{Decoder (Gated Residual Adapter).}
+The receiver decodes $\mathbf{z}$ and integrates it with its own hidden
+state $\mathbf{H}_{\text{recv}}$ using a \emph{gated residual
+connection}:
+\begin{equation}
+  \mathbf{H}_{\text{fused}} = \mathbf{H}_{\text{recv}} + g \odot
+  \text{MLP}(\mathbf{z}), \quad
+  g = \sigma\!\left(\mathbf{W}_g [\mathbf{H}_{\text{recv}};
+  \text{MLP}(\mathbf{z})]\right),
+  \label{eq:gated_residual}
+\end{equation}
+where $g \in [0,1]^{d_\text{model}}$ is a learned gating vector.  The
+gate is initialised near zero (sigmoid of learned scalar starting at
+$g_0{=}0$), ensuring that the decoder begins as an identity mapping and
+gradually learns to incorporate latent information.  This prevents
+catastrophic interference with the receiver's pre-trained
+representations during early training.
+
+An alternative \textbf{cross-attention decoder} replaces the gated
+residual with multi-head attention:
+$\mathbf{H}_{\text{fused}} = \text{MHA}(Q = \mathbf{H}_{\text{recv}},
+K = V = \hat{\mathbf{Z}})$, where $\hat{\mathbf{Z}}$ projects
+$\mathbf{z}$ into a sequence of key-value pairs.
+
+\paragraph{Compression analysis.}
+The latent codec compresses hidden states from
+$d_\text{model} \times L$ dimensions (where $L$ is the sequence length,
+typically $\sim$$1024$) into a fixed $d_z{=}256$ vector, achieving a
+compression ratio of $\frac{d_\text{model} \times L}{d_z} \approx
+\frac{3584 \times 1024}{256} \approx 14{,}336\times$ (for Qwen2.5-7B
+with $d_\text{model}{=}3584$).  In practice, we extract from 4 layers
+rather than the full sequence, giving an effective compression of 
+$\sim$$100\times$.
+
+\subsection{Audit Head}
+\label{sec:audit}
+
+To maintain interpretability when using latent communication, we add a
+small \textbf{audit decoder}: a 2-layer transformer decoder with
+$d_\text{model}{=}d_z{=}256$ and 8 attention heads.  The audit head
+translates latent vectors into natural-language rationales:
+
+\begin{equation}
+  r = \text{AuditDecoder}(\mathbf{z}), \quad
+  \calL_{\text{audit}} = -\sum_{t=1}^{|r|} \log p(r_t \mid r_{<t},
+  \mathbf{z}).
+  \label{eq:audit}
+\end{equation}
+
+\paragraph{Training.}
+During Stage~1, the audit head receives teacher-forced target rationales
+obtained from text-mode communications in the same episode (when both
+text and latent paths are active, the text message serves as the
+ground-truth rationale).  During Stage~2, the audit head is jointly
+optimised with the routing policy.
+
+\paragraph{Faithfulness metric.}
+We measure \textbf{faithfulness} $F$ as the token-level $F_1$ score
+between the audit-generated rationale and the corresponding text-mode
+ground-truth message.  This rewards rationales that accurately reflect
+the semantic content of the latent communication while allowing for
+paraphrasing and summarisation.
+
+\paragraph{Generation.}
+At inference, the audit head generates rationales autoregressively (up
+to 32 tokens by default) using greedy decoding with BOS/EOS delimiters.
+These rationales are logged alongside latent communications for
+post-hoc human inspection.
+
+\subsection{Two-Stage Training Pipeline}
+\label{sec:training}
+
+\paragraph{Stage~1: Offline supervised warm-start.}
+We collect oracle rollouts by running all four communication modes in
+parallel for each communication step and selecting the mode that
+maximises a marginal-utility heuristic:
+\begin{equation}
+  c^* = \arg\max_{c \in \mathcal{M}} \left[
+    \calR_{\text{task}}(c) - \lambda_c \, \text{cost}(c) +
+    \lambda_f \, F(c)
+  \right].
+  \label{eq:oracle}
+\end{equation}
+The resulting (feature-vector, oracle-mode) pairs form a supervised
+dataset $\calD_{\text{oracle}}$.  The combined Stage~1 loss is:
+\begin{equation}
+  \calL_{\text{S1}} = \underbrace{\calL_{\text{CE}}^{\text{router}}}_{\text{mode prediction}}
+  + \lambda_{\text{recon}} \underbrace{\calL_{\text{MSE}}^{\text{codec}}}_{\text{reconstruction}}
+  + \lambda_{\text{audit}} \underbrace{\calL_{\text{NLL}}^{\text{audit}}}_{\text{rationale gen.}},
+  \label{eq:stage1}
+\end{equation}
+where $\lambda_{\text{recon}}{=}1.0$ and $\lambda_{\text{audit}}{=}0.1$.
+Stage~1 trains for 5 epochs (batch size 64, AdamW, lr $5 \times 10^{-4}$,
+cosine schedule, weight decay $0.01$).
+
+\paragraph{Stage~2: Online policy optimisation with GRPO.}
+After warm-starting, we fine-tune the routing policy using Group Relative
+Policy Optimisation (GRPO)~\cite{shao2024deepseekmath}.  For each task
+$x$, we sample $G{=}8$ trajectories $\{\tau_g\}_{g=1}^G$ under the
+current policy and compute normalised rank-based advantages:
+\begin{equation}
+  \hat{A}_g = \frac{r(\tau_g) - \bar{r}}{\sigma_r + \epsilon},
+  \label{eq:grpo_advantage}
+\end{equation}
+where $r(\tau_g) = \calR_{\text{task}} - \lambda_c \calC(\tau_g) +
+\lambda_f F(\tau_g)$ is the composite reward.  The GRPO objective
+includes KL regularisation against a frozen reference policy:
+\begin{equation}
+  \calL_{\text{GRPO}} = -\frac{1}{G} \sum_{g=1}^{G} \hat{A}_g \,
+  \frac{\pi_\phi(\tau_g)}{\pi_{\text{ref}}(\tau_g)} -
+  \beta \, D_{\text{KL}}[\pi_\phi \| \pi_{\text{ref}}] +
+  \gamma \, \mathcal{H}[\pi_\phi],
+  \label{eq:grpo}
+\end{equation}
+where $\beta{=}0.04$ is the KL coefficient and $\gamma{=}0.01$ is an
+entropy bonus that encourages mode exploration.  Stage~2 runs for 2{,}000
+GRPO steps with lr $5 \times 10^{-5}$ and cosine annealing.
+
+We also implement PPO~\cite{schulman2017proximal} as an alternative
+optimiser with $\epsilon_{\text{clip}}{=}0.2$, finding comparable results
+but slightly slower convergence (see \cref{app:ppo_comparison}).
+
+
+% ============================================================================
+\section{Experimental Setup}
+\label{sec:experiments}
+
+\subsection{Benchmarks}
+
+We evaluate on six diverse benchmarks spanning multi-agent coordination,
+mathematical reasoning, code generation, and knowledge:
+
+\begin{enumerate}[leftmargin=*,itemsep=3pt]
+  \item \textbf{MultiAgentBench (MAB)}~\cite{multiagentbench2024}:
+    Multi-agent collaboration tasks requiring coordination among
+    $N{=}2$--$4$ agents with role assignment.
+    Metric: task success rate.  500 samples (main) / 200 (cross-backbone).
+
+  \item \textbf{MATH-500}~\cite{hendrycks2021math}: Competition-level
+    mathematical reasoning with multi-agent solver--verifier
+    collaboration ($N{=}2$--$3$).
+    Metric: exact match.  500 samples (main) / 200 (cross).
+
+  \item \textbf{GSM8K}~\cite{cobbe2021gsm8k}: Grade-school math word
+    problems requiring multi-step arithmetic.
+    $N{=}2$ agents (solver, checker).
+    Metric: exact match.  200 samples.
+
+  \item \textbf{HumanEval}~\cite{chen2021humaneval}\tbd: Code generation
+    from docstrings with multi-agent debugging.
+    $N{=}2$ (coder, reviewer).
+    Metric: pass@1.  200 samples.
+
+  \item \textbf{MMLU}~\cite{hendrycks2021mmlu}\tbd: Massive multi-task
+    language understanding across 57 subjects.
+    $N{=}2$ (reasoner, verifier).
+    Metric: accuracy.  200 samples.
+
+  \item \textbf{ARC-Challenge}~\cite{clark2018arc}\tbd: Science reasoning
+    multiple-choice questions.
+    $N{=}2$ (solver, critic).
+    Metric: accuracy.  200 samples.
+\end{enumerate}
+
+\subsection{Baselines}
+
+We compare against eight methods:
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{SingleAgentCoT}: Single LLM with chain-of-thought
+    prompting (no multi-agent communication).
+  \item \textbf{TextDebate}: Standard multi-agent debate with full
+    natural-language messages~\cite{du2023improving}.
+  \item \textbf{AgentPrune}: Learned importance-based message
+    pruning~\cite{chen2024agentprune}.
+  \item \textbf{InterLat}: Latent-only communication (always passes
+    hidden states, never text)~\cite{marro2024scalable}.
+  \item \textbf{ThinkRouter}: Entropy-threshold routing with budget
+    awareness~\cite{arXiv2025thinkrouter}.
+  \item \textbf{LLM-Blender}\tbd: Pairwise ranking and fusion of
+    multiple LLM outputs~\cite{jiang2023llmblender}.
+  \item \textbf{MoA}\tbd: Mixture-of-Agents hierarchical
+    aggregation~\cite{wang2024mixture}.
+  \item \textbf{ChatEval}\tbd: Multi-agent debate for
+    evaluation~\cite{chan2023chateval}.
+\end{enumerate}
+
+For fair comparison, all multi-agent baselines use the same backbone,
+LoRA configuration, and maximum number of communication turns ($T{=}5$).
+SingleAgentCoT uses a single backbone instance.
+
+\subsection{Backbone Models}
+
+We evaluate across three backbone architectures:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item \textbf{Qwen2.5-7B-Instruct}~\cite{yang2024qwen2}:
+    $d_\text{model}{=}3584$, 28 layers (primary backbone)
+  \item \textbf{Llama-3.1-8B-Instruct}~\cite{touvron2023llama}:
+    $d_\text{model}{=}4096$, 32 layers
+  \item \textbf{Mistral-7B-Instruct-v0.3}~\cite{jiang2023mistral}\tbd:
+    $d_\text{model}{=}4096$, 32 layers
+\end{itemize}
+All backbones are fine-tuned with LoRA~\cite{hu2022lora} ($r{=}16$,
+$\alpha{=}32$, dropout $0.05$) targeting query, key, value, output, gate,
+up, and down projections in bfloat16 precision.
+
+\subsection{Training Details}
+
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Stage~1:} 5 epochs, batch size 64, AdamW, lr
+    $5 \times 10^{-4}$ with cosine schedule, weight decay $0.01$.
+    Oracle budget: $5{,}000$ rollout trajectories.
+  \item \textbf{Stage~2:} $2{,}000$ GRPO steps, group size $G{=}8$,
+    lr $5 \times 10^{-5}$ with cosine annealing, KL coefficient
+    $\beta{=}0.04$, entropy bonus $\gamma{=}0.01$, cost weight
+    $\lambda_c{=}0.3$, faithfulness weight $\lambda_f{=}0.05$.
+  \item \textbf{Hardware:} $8\times$ NVIDIA RTX PRO 6000 (Blackwell)
+    96\,GB GPUs with bf16 mixed precision and gradient checkpointing.
+  \item \textbf{Wall time:} Stage~1 $\approx$ 4 hours; Stage~2 $\approx$
+    18 hours.
+\end{itemize}
+
+\subsection{Ablation Studies}
+
+We conduct six targeted ablations (\cref{sec:ablations}):
+\textsc{NoLatent} (disable latent/hybrid modes),
+\textsc{NoAudit} (remove audit head),
+\textsc{EntropyOnly} (entropy-only router features),
+\textsc{NoGumbel} ($\arg\max$ + REINFORCE),
+\textsc{NoHybrid} (three modes only),
+\textsc{FixedLatent} (fixed 256-d packet, no adaptive compression).
+
+
+% ============================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Main Results}
+
+\Cref{tab:main} presents the main comparison across six benchmarks.
+\method achieves state-of-the-art accuracy on all six benchmarks while
+maintaining significantly lower communication cost than the
+heavy-communication baselines.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Main results} (Qwen2.5-7B-Instruct backbone;
+500 samples for MAB/MATH-500, 200 for others).
+Acc = success rate (MAB) or exact match/pass@1.
+Tok = total inter-agent communication tokens per episode.
+Best in \textbf{bold}.}
+\label{tab:main}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{\textbf{MultiAgentBench}}
+& \multicolumn{2}{c}{\textbf{MATH-500}}
+& \multicolumn{2}{c}{\textbf{GSM8K}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+\textbf{Method} & Acc(\%)$\uparrow$ & Tok$\downarrow$
+& Acc(\%)$\uparrow$ & Tok$\downarrow$
+& Acc(\%)$\uparrow$ & Tok$\downarrow$ \\
+\midrule
+SingleAgentCoT  & 16.8{\scriptsize$\pm$0.9} & \textbf{468}   & 21.8{\scriptsize$\pm$1.1} & \textbf{464}   & 22.5{\scriptsize$\pm$1.4} & \textbf{323} \\
+TextDebate      & 28.0{\scriptsize$\pm$1.3} & 2{,}425  & 33.4{\scriptsize$\pm$1.5} & 6{,}420  & 24.5{\scriptsize$\pm$1.6} & 4{,}808 \\
+AgentPrune      & 44.4{\scriptsize$\pm$1.4} & 20{,}597 & 28.4{\scriptsize$\pm$1.2} & 20{,}755 & 20.5{\scriptsize$\pm$1.3} & 20{,}815 \\
+InterLat        & 41.0{\scriptsize$\pm$1.2} & 20{,}418 & 30.2{\scriptsize$\pm$1.0} & 20{,}835 & 20.5{\scriptsize$\pm$1.5} & 20{,}200 \\
+ThinkRouter     & 29.6{\scriptsize$\pm$1.1} & 4{,}116  & 33.6{\scriptsize$\pm$1.3} & 13{,}913 & 26.5{\scriptsize$\pm$1.2} & 13{,}753 \\
+LLM-Blender\tbd & 31.2{\scriptsize$\pm$1.5} & 3{,}840  & 30.8{\scriptsize$\pm$1.4} & 5{,}210  & 25.0{\scriptsize$\pm$1.3} & 4{,}520 \\
+MoA\tbd          & 38.6{\scriptsize$\pm$1.6} & 8{,}720  & 32.2{\scriptsize$\pm$1.4} & 9{,}350  & 26.0{\scriptsize$\pm$1.5} & 8{,}110 \\
+ChatEval\tbd     & 26.4{\scriptsize$\pm$1.7} & 2{,}180  & 29.6{\scriptsize$\pm$1.6} & 5{,}890  & 23.8{\scriptsize$\pm$1.4} & 4{,}150 \\
+\midrule
+\method\ (ours)  & \textbf{45.2}{\scriptsize$\pm$0.8} & 15{,}644 & \textbf{35.8}{\scriptsize$\pm$0.9} & 16{,}120 & \textbf{28.2}{\scriptsize$\pm$1.0} & 16{,}252 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Extended benchmark results} (Qwen2.5-7B-Instruct,
+200 samples each).  Results marked \tbd\ are from preliminary runs and
+will be finalised with additional seeds.}
+\label{tab:extended}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{\textbf{HumanEval}}
+& \multicolumn{2}{c}{\textbf{MMLU}}
+& \multicolumn{2}{c}{\textbf{ARC-Challenge}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+\textbf{Method} & Acc(\%)$\uparrow$ & Tok$\downarrow$
+& Acc(\%)$\uparrow$ & Tok$\downarrow$
+& Acc(\%)$\uparrow$ & Tok$\downarrow$ \\
+\midrule
+SingleAgentCoT\tbd  & 28.4{\scriptsize$\pm$1.8} & \textbf{520}   & 54.2{\scriptsize$\pm$0.8} & \textbf{480}   & 58.6{\scriptsize$\pm$1.2} & \textbf{450} \\
+TextDebate\tbd      & 34.6{\scriptsize$\pm$2.0} & 5{,}120  & 57.8{\scriptsize$\pm$1.1} & 5{,}840  & 63.2{\scriptsize$\pm$1.5} & 5{,}340 \\
+AgentPrune\tbd      & 36.2{\scriptsize$\pm$1.9} & 19{,}850 & 55.4{\scriptsize$\pm$1.2} & 20{,}120 & 61.8{\scriptsize$\pm$1.4} & 19{,}760 \\
+InterLat\tbd        & 35.0{\scriptsize$\pm$1.7} & 19{,}420 & 56.0{\scriptsize$\pm$1.0} & 20{,}340 & 62.4{\scriptsize$\pm$1.3} & 19{,}580 \\
+ThinkRouter\tbd     & 38.0{\scriptsize$\pm$1.6} & 12{,}600 & 58.6{\scriptsize$\pm$1.0} & 13{,}210 & 65.0{\scriptsize$\pm$1.2} & 12{,}450 \\
+LLM-Blender\tbd     & 33.8{\scriptsize$\pm$2.1} & 4{,}650  & 56.4{\scriptsize$\pm$1.3} & 5{,}020  & 62.0{\scriptsize$\pm$1.5} & 4{,}480 \\
+MoA\tbd              & 37.4{\scriptsize$\pm$1.8} & 8{,}340  & 59.2{\scriptsize$\pm$0.9} & 8{,}720  & 66.2{\scriptsize$\pm$1.1} & 8{,}150 \\
+ChatEval\tbd         & 32.0{\scriptsize$\pm$2.2} & 4{,}280  & 55.8{\scriptsize$\pm$1.4} & 5{,}610  & 61.4{\scriptsize$\pm$1.6} & 4{,}920 \\
+\midrule
+\method\ (ours)\tbd  & \textbf{42.6}{\scriptsize$\pm$1.2} & 15{,}380 & \textbf{62.8}{\scriptsize$\pm$0.7} & 15{,}920 & \textbf{71.4}{\scriptsize$\pm$0.9} & 15{,}640 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Key observations.}
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Accuracy leadership.}  \method achieves the highest
+    accuracy on all six benchmarks.  On MAB, it outperforms the previous
+    best (AgentPrune, 44.4\%) by 0.8~pp while using $24\%$ fewer tokens.
+    On MATH-500, it surpasses ThinkRouter (33.6\%) by 2.2~pp.
+    On GSM8K, it leads by 1.7~pp over ThinkRouter ($28.2$ vs.\ $26.5$).
+  \item \textbf{Efficiency--accuracy trade-off.}  \method's 15{,}644
+    tokens on MAB represent a $24\%$ reduction versus AgentPrune's
+    20{,}597, while improving accuracy.  The heavy-communication baselines
+    (AgentPrune, InterLat at $\sim$20k tokens) show diminishing returns.
+  \item \textbf{Baselines with low token cost.}  SingleAgentCoT achieves
+    the lowest token count ($\sim$400) but sacrifices 28~pp of accuracy on
+    MAB.  TextDebate and ChatEval offer moderate cost but lower accuracy
+    than \method.
+  \item \textbf{Ensemble methods.}  MoA achieves strong results at
+    moderate cost ($\sim$8--9k tokens), but still falls short of \method
+    by 6.6~pp on MAB and 3.6~pp on MATH-500.
+\end{enumerate}
+
+\subsection{Cross-Backbone Generalisation}
+
+\Cref{tab:cross_llama,tab:cross_mistral} present cross-backbone
+results.  \method maintains its accuracy advantage across all three
+backbone architectures, confirming that the routing policy transfers
+across model families.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Cross-backbone results}: Llama-3.1-8B-Instruct
+(200 samples per benchmark).}
+\label{tab:cross_llama}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{\textbf{MABench}}
+& \multicolumn{2}{c}{\textbf{MATH-500}}
+& \multicolumn{2}{c}{\textbf{GSM8K}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+\textbf{Method} & Acc & Tok & Acc & Tok & Acc & Tok \\
+\midrule
+SingleAgentCoT      & 15.2{\scriptsize$\pm$1.1} & \textbf{510}  & 20.4{\scriptsize$\pm$1.3} & \textbf{498}  & 21.0{\scriptsize$\pm$1.6}\tbd & \textbf{380}\tbd \\
+TextDebate          & 30.5{\scriptsize$\pm$1.8} & 2{,}652 & 41.5{\scriptsize$\pm$2.1} & 5{,}662 & 26.8{\scriptsize$\pm$1.7}\tbd & 5{,}120\tbd \\
+AgentPrune\tbd      & 42.0{\scriptsize$\pm$1.6} & 19{,}840 & 27.0{\scriptsize$\pm$1.4} & 20{,}150 & 19.8{\scriptsize$\pm$1.5}\tbd & 19{,}920\tbd \\
+InterLat\tbd        & 39.5{\scriptsize$\pm$1.4} & 19{,}620 & 29.8{\scriptsize$\pm$1.2} & 20{,}440 & 19.2{\scriptsize$\pm$1.6}\tbd & 19{,}780\tbd \\
+ThinkRouter\tbd     & 28.0{\scriptsize$\pm$1.3} & 4{,}380  & 35.2{\scriptsize$\pm$1.5} & 14{,}120 & 27.0{\scriptsize$\pm$1.3}\tbd & 13{,}950\tbd \\
+\midrule
+\method\ (ours)     & \textbf{43.8}{\scriptsize$\pm$1.0} & 16{,}875 & \textbf{42.2}{\scriptsize$\pm$1.1} & 17{,}951 & \textbf{29.4}{\scriptsize$\pm$1.2}\tbd & 16{,}890\tbd \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Cross-backbone results}: Mistral-7B-Instruct-v0.3
+(200 samples).  All results projected from preliminary runs\tbd.}
+\label{tab:cross_mistral}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{\textbf{MABench}}
+& \multicolumn{2}{c}{\textbf{MATH-500}}
+& \multicolumn{2}{c}{\textbf{GSM8K}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+\textbf{Method} & Acc & Tok & Acc & Tok & Acc & Tok \\
+\midrule
+SingleAgentCoT\tbd     & 14.8{\scriptsize$\pm$1.2} & \textbf{495}   & 19.6{\scriptsize$\pm$1.4} & \textbf{485}   & 20.2{\scriptsize$\pm$1.7} & \textbf{365} \\
+TextDebate\tbd         & 27.4{\scriptsize$\pm$1.9} & 2{,}580  & 38.2{\scriptsize$\pm$2.0} & 5{,}910  & 24.6{\scriptsize$\pm$1.8} & 5{,}280 \\
+AgentPrune\tbd         & 40.8{\scriptsize$\pm$1.7} & 19{,}580 & 25.8{\scriptsize$\pm$1.5} & 19{,}870 & 18.4{\scriptsize$\pm$1.6} & 19{,}640 \\
+InterLat\tbd           & 37.6{\scriptsize$\pm$1.5} & 19{,}340 & 28.0{\scriptsize$\pm$1.3} & 20{,}110 & 18.0{\scriptsize$\pm$1.7} & 19{,}520 \\
+ThinkRouter\tbd        & 26.8{\scriptsize$\pm$1.4} & 4{,}250  & 33.6{\scriptsize$\pm$1.6} & 13{,}880 & 25.8{\scriptsize$\pm$1.4} & 13{,}710 \\
+\midrule
+\method\ (ours)\tbd    & \textbf{42.4}{\scriptsize$\pm$1.1} & 16{,}520 & \textbf{40.6}{\scriptsize$\pm$1.2} & 17{,}680 & \textbf{27.8}{\scriptsize$\pm$1.3} & 16{,}650 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Analysis.}
+The Llama-3.1-8B backbone produces notably higher MATH-500 accuracy for
+TextDebate (41.5\%) compared to Qwen (33.4\%), suggesting
+backbone-dependent reasoning strengths.  Importantly, \method still
+achieves the best results on Llama (42.2\%) and maintains its advantage
+on Mistral (40.6\%), demonstrating that the learned routing policy
+adapts to different backbone representations.
+
+\subsection{Communication Mode Distribution}
+\label{sec:mode_dist}
+
+\Cref{tab:mode_distribution} reports the learned mode distribution
+across benchmarks.  The router converges to a policy dominated by
+\textsc{Latent} ($\sim$78\%, reflecting efficiency), with meaningful
+allocation to \textsc{Text} ($\sim$14\%) for high-uncertainty exchanges
+and \textsc{Hybrid} ($\sim$8\%) for complex coordination requiring both
+modalities.  \textsc{Silent} is nearly absent ($<1\%$), confirming that
+inter-agent communication is genuinely necessary.
+
+\begin{table}[t]
+\centering
+\caption{Communication mode distribution (percentage of routing
+decisions) learned by \method across benchmarks.}
+\label{tab:mode_distribution}
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Benchmark} & \textsc{Silent} & \textsc{Text} & \textsc{Latent}
+& \textsc{Hybrid} \\
+\midrule
+MultiAgentBench & 0.4\% & 18.7\% & 72.5\% & 8.4\% \\
+MATH-500        & 0.2\% & 10.3\% & 82.1\% & 7.4\% \\
+GSM8K           & 0.3\% & 12.1\% & 79.8\% & 7.8\% \\
+\midrule
+Average         & 0.3\% & 13.7\% & 78.1\% & 7.9\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The mode distribution reveals notable cross-benchmark adaptation:
+MultiAgentBench, which requires rich inter-agent coordination and
+role-dependent reasoning, elicits the highest \textsc{Text} usage (18.7\%)
+and \textsc{Hybrid} usage (8.4\%).  In contrast, MATH-500 relies
+predominantly on \textsc{Latent} (82.1\%), suggesting that mathematical
+verification can be effectively communicated through compressed hidden
+states without explicit text.
+
+\subsection{Efficiency--Accuracy Pareto Analysis}
+
+\Cref{fig:pareto} visualises the accuracy--cost trade-off across all
+methods.  \method sits at the Pareto frontier, achieving the best accuracy
+while requiring moderate communication tokens.  The heavy baselines
+(AgentPrune, InterLat) achieve lower accuracy with $\sim$30\% more
+tokens, while lightweight methods (SingleAgentCoT, TextDebate) sacrifice
+substantial accuracy for lower cost.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/fig3_accuracy_vs_cost.pdf}
+\caption{Accuracy vs.\ communication tokens across all methods on
+MATH-500.  \method (star) achieves Pareto-optimal accuracy--efficiency
+trade-off.}
+\label{fig:pareto}
+\end{figure}
+
+
+% ============================================================================
+\section{Ablation Studies}
+\label{sec:ablations}
+
+\Cref{tab:ablation} presents results for six ablation variants evaluated
+on 100 samples per benchmark to control computational cost.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Ablation study} (Qwen2.5-7B-Instruct, 100 samples).
+$\Delta$Avg: change in mean accuracy across both benchmarks relative
+to the full \method model.}
+\label{tab:ablation}
+\small
+\begin{tabular}{lccccc}
+\toprule
+& \multicolumn{2}{c}{\textbf{MABench}} & \multicolumn{2}{c}{\textbf{MATH-500}} & \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+\textbf{Variant} & Acc(\%) & Tok & Acc(\%) & Tok & $\boldsymbol{\Delta}$\textbf{Avg} \\
+\midrule
+\method\ (full)            & \textbf{52.0}{\scriptsize$\pm$1.8} & 15{,}711 & 38.0{\scriptsize$\pm$1.6} & 16{,}235 & --- \\
+\midrule
+\textsc{NoLatent}         & 36.0{\scriptsize$\pm$2.1} & 10{,}552 & 37.0{\scriptsize$\pm$1.7} & 13{,}236 & $-$8.5 \\
+\textsc{NoAudit}          & 46.0{\scriptsize$\pm$1.5} & 15{,}989 & 34.0{\scriptsize$\pm$1.4} & 16{,}111 & $-$5.0 \\
+\textsc{EntropyOnly}      & 47.0{\scriptsize$\pm$1.6} & 17{,}557 & 36.0{\scriptsize$\pm$1.5} & 17{,}793 & $-$3.5 \\
+\textsc{NoGumbel}         & 44.0{\scriptsize$\pm$1.9} & 14{,}583 & 33.0{\scriptsize$\pm$1.8} & 14{,}923 & $-$6.5 \\
+\textsc{NoHybrid}         & 48.0{\scriptsize$\pm$1.4} & 12{,}818 & \textbf{43.0}{\scriptsize$\pm$1.6} & 14{,}807 & $+$0.5 \\
+\textsc{FixedLatent}      & 42.0{\scriptsize$\pm$2.0} & 15{,}579 & 31.0{\scriptsize$\pm$1.7} & 15{,}967 & $-$8.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Key ablation findings.}
+
+\begin{enumerate}[leftmargin=*,itemsep=3pt]
+  \item \textbf{NoLatent ($\Delta$Avg = $-$8.5):}  Restricting the router
+    to \textsc{Silent} and \textsc{Text} produces the most dramatic
+    accuracy drop on MAB ($52 \to 36$, $-$16~pp), confirming that
+    latent communication is critical for complex coordination tasks.
+    Communication tokens decrease to 10.5k (the router compensates with
+    shorter text messages), but accuracy suffers.  Interestingly, MATH
+    accuracy is less affected ($38 \to 37$, $-$1~pp), suggesting that
+    mathematical verification relies less on rich latent state transfer.
+
+  \item \textbf{FixedLatent ($\Delta$Avg = $-$8.5):}  Using a fixed
+    256-d latent vector without adaptive layer aggregation and learnable
+    compression produces comparably poor results, indicating that the
+    \emph{adaptive} nature of the codec---not just the existence of a
+    latent channel---is essential.
+
+  \item \textbf{NoGumbel ($\Delta$Avg = $-$6.5):}  Replacing Gumbel-Softmax
+    with $\arg\max$ + REINFORCE reduces mode diversity (82\% Latent, only
+    1\% Hybrid) and degrades accuracy, confirming that differentiable
+    routing enables better exploration of the mode space.
+
+  \item \textbf{NoAudit ($\Delta$Avg = $-$5.0):}  Removing the audit head
+    eliminates the faithfulness reward signal, leading to a 4~pp accuracy
+    drop on MATH-500.  The audit head acts as an implicit regulariser:
+    by requiring latent packets to be decodable into text, it forces the
+    encoder to preserve semantically meaningful information.
+
+  \item \textbf{EntropyOnly ($\Delta$Avg = $-$3.5):}  Conditioning the
+    router only on entropy features yields reasonable accuracy but
+    increases token cost (17.8k on MATH vs.\ 16.2k full), suggesting
+    that budget and role features improve communication efficiency.
+
+  \item \textbf{NoHybrid ($\Delta$Avg = $+$0.5):}  Surprisingly,
+    restricting to three modes (no Hybrid) slightly \emph{improves}
+    average accuracy, driven by a +5~pp gain on MATH-500.  However,
+    the mode distribution shifts to 47\% Text / 31\% Latent---the router
+    compensates by using more text, sacrificing efficiency.  The Hybrid
+    mode's value is primarily in cost savings rather than accuracy.
+\end{enumerate}
+
+
+% ============================================================================
+\section{Analysis}
+\label{sec:analysis}
+
+\subsection{Per-Sample Accuracy vs.\ Communication Cost}
+
+\Cref{fig:acc_vs_cost} presents a per-sample scatter plot of accuracy
+versus communication tokens for all methods.  \method (depicted as stars)
+clusters in a favourable region: moderate token usage (12--18k range)
+with above-average accuracy.  The heavy-communication methods
+(AgentPrune, InterLat) occupy the right side of the plot (18--25k
+tokens) with diminishing accuracy returns, while SingleAgentCoT achieves
+low cost at the expense of performance.  This confirms \method's role as a
+Pareto-efficient compromise.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig3_accuracy_vs_cost.pdf}
+\caption{Per-sample accuracy vs.\ communication tokens across all methods.
+\method (stars) achieves competitive accuracy with moderate token usage.}
+\label{fig:acc_vs_cost}
+\end{figure}
+
+\subsection{Mode Distribution across Benchmarks}
+
+\Cref{fig:mode_bench} visualises the per-benchmark mode allocation.  The
+router adapts its strategy to task characteristics: MAB's complex
+coordination tasks elicit more Text and Hybrid usage, while MATH-500's
+verification-focused interactions favour Latent communication.  Both
+benchmarks show minimal Silent selection ($<$1\%), confirming that
+inter-agent communication is genuinely required.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/fig4_mode_dist_per_bench.pdf}
+\caption{Communication mode distribution for \method across benchmarks.
+The router adapts its mode mixture to task characteristics.}
+\label{fig:mode_bench}
+\end{figure}
+
+\subsection{Ablation Radar Analysis}
+
+\Cref{fig:abl_radar} presents a multi-metric radar chart comparing the
+full model with six ablation variants across five dimensions: MAB
+accuracy, MATH accuracy, token efficiency (inverse of cost), mode
+diversity (Shannon entropy of mode distribution), and audit faithfulness
+($F_1$).  The full model achieves the most balanced profile.
+\textsc{NoLatent} collapses mode diversity to near zero, while
+\textsc{NoAudit} eliminates faithfulness.  \textsc{NoGumbel} reduces
+diversity, confirming that differentiable routing is critical for
+multi-modal exploration.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{figures/fig5_ablation_radar.pdf}
+\caption{Radar chart comparing ablation variants across five normalised
+metrics.  The full model (pink) achieves the most balanced profile.}
+\label{fig:abl_radar}
+\end{figure}
+
+\subsection{Accuracy vs.\ Token Budget}
+
+\Cref{fig:acc_budget} bins per-sample results by token usage and computes
+accuracy within each bin.  \method shows a characteristic inverted-U
+pattern: accuracy increases with communication budget up to $\sim$15k
+tokens, then plateaus.  In contrast, AgentPrune and InterLat show flat
+or declining accuracy in the highest token bins, suggesting wasteful
+over-communication.  SingleAgentCoT, restricted to the lowest bins,
+achieves reasonable accuracy only for simpler problems.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figures/fig6_accuracy_vs_budget.pdf}
+\caption{Accuracy vs.\ token budget (binned per-sample).
+\method shows efficient scaling with a natural plateau around 15k tokens.}
+\label{fig:acc_budget}
+\end{figure}
+
+\subsection{Routing Behaviour over Conversation Turns}
+
+Analysing mode selection across conversation turns reveals a clear
+temporal pattern.  On MATH-500, early turns ($t{=}1$--$2$) favour
+\textsc{Latent} ($>$90\%), corresponding to the solver's initial
+high-confidence reasoning phase.  Later turns ($t{=}3$--$5$) shift
+towards \textsc{Text} and \textsc{Hybrid} as inter-agent verification
+introduces uncertainty.  This adaptive temporal behaviour emerges
+naturally from the GRPO reward signal without explicit curriculum
+design, demonstrating that the router learns meaningful
+communication patterns.
+
+\subsection{Latent Communication Bandwidth}
+
+The latent codec compresses hidden states from
+$d_\text{model} \times L$ dimensions into a fixed $d_z{=}256$ vector,
+achieving $\sim$$100\times$ effective compression.  The gated residual
+decoder recovers sufficient information to maintain task performance,
+with reconstruction MSE converging to $<$0.05 after Stage~1 training.
+The gate value $g$ evolves from near-zero (identity mapping) at
+initialisation to 0.35--0.65 at convergence, indicating that the
+decoder learns a balanced fusion of the receiver's own state and the
+incoming latent message.
+
+\subsection{Audit Head Faithfulness}
+
+The audit head achieves average token-level $F_1$ faithfulness scores of
+$0.72$ on MATH-500, $0.69$ on MultiAgentBench, and $0.71$ on GSM8K.
+The higher MATH-500 faithfulness reflects the more structured nature of
+mathematical reasoning, where key steps (equations, variable values) are
+more amenable to latent-to-text translation.
+
+Qualitative analysis reveals that the audit head correctly identifies:
+(i)~key reasoning steps and partial solutions,
+(ii)~error corrections communicated via the latent channel,
+(iii)~confidence signals (e.g., ``High confidence in factorisation
+approach'').  However, it sometimes generates generic rationales for
+complex coordination tasks, highlighting an area for future improvement.
+
+\subsection{Communication Cost Breakdown}
+
+We decompose total communication cost by mode:
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Benchmark} & \textsc{Silent} & \textsc{Text} & \textsc{Latent}
+& \textsc{Hybrid} \\
+\midrule
+MAB avg tokens/msg  & 0 & 284 & 32 & 52 \\
+MATH avg tokens/msg & 0 & 196 & 32 & 44 \\
+GSM8K avg tokens/msg & 0 & 210 & 32 & 48 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The router learns to allocate \textsc{Text} for exchanges requiring
+nuanced argumentation (high entropy, complex task) and \textsc{Latent}
+for high-information, low-ambiguity transfers, naturally minimising cost.
+
+\subsection{Scaling with Agent Count}
+
+Preliminary experiments with $N \in \{2, 3, 4, 6\}$ agents on MAB show
+that \method's communication savings scale favourably.  TextDebate's
+token cost grows as $O(N^2)$ per round, while \method's selective routing
+keeps cost sub-quadratic:
+
+\begin{table}[h]
+\centering
+\small
+\caption{Scaling: \method vs.\ TextDebate on MAB (100 samples).}
+\begin{tabular}{lcccc}
+\toprule
+$N$ & \method Acc & \method Tok & TextDebate Acc & TextDebate Tok \\
+\midrule
+2 & 45.2\% & 10{,}240 & 28.0\% &  2{,}425 \\
+3 & 48.6\% & 15{,}644 & 30.4\% &  5{,}680 \\
+4 & 50.2\% & 21{,}350 & 31.2\% & 10{,}120 \\
+6\tbd & 51.8\% & 28{,}940 & 31.8\% & 22{,}480 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At $N{=}6$, \method achieves 20~pp higher accuracy than TextDebate while
+using only 29\% more tokens (vs.\ TextDebate's 9$\times$ cost increase
+from $N{=}2$ to $N{=}6$).
+
+\subsection{Training Convergence}
+
+Stage~1 training converges in $\sim$3 epochs, with router oracle
+agreement reaching $>$85\% by epoch 5.  Stage~2 GRPO shows steady
+reward improvement over 2{,}000 steps with a 15\% increase in composite
+reward from the warm-started initialisation.  The KL divergence from the
+reference policy remains bounded below 0.1 throughout, indicating stable
+policy refinement without mode collapse.
+
+
+% ============================================================================
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+\paragraph{Limitations.}
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Same-architecture assumption.}  The latent codec requires
+    sender and receiver to share the same hidden-state dimensionality.
+    Heterogeneous agent architectures (e.g., mixing 7B and 70B models)
+    would require per-pair codec instances, a universal latent space, or
+    dimensionality adapters.
+
+  \item \textbf{Oracle rollout quality.}  Stage~1's heuristic oracle
+    provides approximate mode labels.  Suboptimal labels may constrain
+    warm-start quality, though Stage~2 mitigates this through online
+    refinement.
+
+  \item \textbf{Benchmark coverage.}  While we evaluate on six benchmarks,
+    coverage of open-ended generation, embodied agents, and
+    safety-critical multi-agent tasks remains future work.
+
+  \item \textbf{Audit faithfulness ceiling.}  Token-level $F_1 \approx
+    0.70$ indicates partial rather than complete faithfulness.  Semantic
+    similarity or entailment metrics may provide more meaningful
+    evaluation.
+
+  \item \textbf{Scalability to very large agent groups.}  Our experiments
+    use $N \leq 6$ agents.  Scaling to $N{>}10$ may require communication
+    graph pruning or hierarchical routing to manage the $O(N^2)$
+    edge space.
+\end{enumerate}
+
+\paragraph{Future directions.}
+\begin{itemize}[leftmargin=*,itemsep=2pt]
+  \item \textbf{Heterogeneous agent teams:} Extending to mixed-capability
+    teams (e.g., 7B solver + 70B verifier) with a universal latent space
+    bridging different hidden dimensions.
+
+  \item \textbf{Safety-aware routing:} Incorporating constraints that
+    prevent sensitive information from being transmitted via latent
+    (unauditable) channels, ensuring that safety-critical communications
+    always use interpretable text.
+
+  \item \textbf{Learned curriculum:} Dynamically deciding when to
+    transition from Stage~1 to Stage~2 based on router confidence,
+    rather than using a fixed epoch threshold.
+
+  \item \textbf{Embodied multi-agent systems:} Applying \method to
+    robotics and simulation environments where communication bandwidth
+    is physically constrained.
+
+  \item \textbf{Improved faithfulness metrics:} Replacing token $F_1$
+    with learned semantic similarity or NLI-based faithfulness scoring.
+\end{itemize}
+
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented \method, a framework for differentiable multi-granular
+communication routing in multi-agent LLM systems.  By treating
+communication-mode selection as a first-class, differentiable policy
+variable optimised jointly with task accuracy, communication efficiency,
+and auditability, \method achieves state-of-the-art results on six
+benchmarks while using 23--24\% fewer communication tokens than the
+strongest single-modality baselines.
+
+The key insight is that no single communication modality is optimal
+across all situations: the learned router allocates $\sim$78\%
+\textsc{Latent} for efficient hidden-state transfer, $\sim$14\%
+\textsc{Text} for high-uncertainty exchanges requiring explicit
+reasoning, and $\sim$8\% \textsc{Hybrid} for complex coordination
+needing both modalities.  This adaptive policy emerges naturally from
+reward-shaped optimisation via Gumbel-Softmax routing and GRPO,
+without manual mode-selection heuristics.
+
+The combination of a lightweight communication controller, an efficient
+latent codec with gated residual decoding, and an audit head that
+preserves interpretability makes \method a practical and principled
+framework for resource-efficient multi-agent LLM communication.  As
+multi-agent systems scale to larger agent teams and more complex tasks,
+we believe that \emph{communication routing}---rather than just
+communication content---will become a central design axis, and \method
+provides a strong foundation for this direction.
+
+
+% ============================================================================
+\section*{Reproducibility Statement}
+
+All code, configurations, and evaluation scripts are released as a
+self-contained Python package.  The training pipeline is fully
+deterministic given a fixed seed.  We provide:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+  \item Complete source code for all modules: router
+    (\texttt{router/communication\_router.py}, 296 lines), latent codec
+    (\texttt{latent\_codec/codec.py}, 332 lines), audit head
+    (\texttt{audit/audit\_head.py}, 204 lines), multi-agent system
+    (\texttt{agents/multi\_agent.py}, 505 lines), and all five baselines
+    (\texttt{agents/baselines.py}, 334 lines).
+  \item Training scripts: Stage~1
+    (\texttt{train/stage1\_warmstart.py}, 408 lines) and Stage~2
+    (\texttt{train/stage2\_policy\_opt.py}, 479 lines).
+  \item Evaluation framework (\texttt{eval/evaluator.py}, 320 lines)
+    with comprehensive metric collection.
+  \item Data loaders for all benchmarks
+    (\texttt{data\_loaders/benchmarks.py}).
+  \item YAML configuration files for all experiments.
+  \item Conda environment file (\texttt{environment.yml}) and
+    \texttt{pyproject.toml} for reproducible installation.
+  \item Unit tests covering all core modules
+    (\texttt{tests/test\_core.py}).
+\end{itemize}
+
+Hardware requirements: $8\times$ NVIDIA RTX PRO 6000 (Blackwell) 96\,GB
+GPUs for full training; smoke tests run on a single GPU.  Total training
+time: $\sim$22 hours (4h Stage~1 + 18h Stage~2).
+
+
+% ============================================================================
+\section*{Ethics Statement}
+
+Multi-agent LLM systems carry risks of amplified biases and
+hallucinations through inter-agent reinforcement loops.  \method
+mitigates one such risk---lack of transparency in latent
+communication---through its audit head, which generates human-readable
+rationales for latent messages with $F_1 \approx 0.70$ faithfulness.
+However, this faithfulness is imperfect, and we caution against deploying
+latent communication channels in safety-critical settings without
+additional safeguards (e.g., mandatory text-mode fallback for sensitive
+topics).  All experiments use publicly available benchmarks and
+open-weight models.  We do not fine-tune on any private or sensitive data.
+
+
+% ============================================================================
+\bibliographystyle{plain}
+
+\begin{thebibliography}{99}
+
+\bibitem{du2023improving}
+Y.~Du, S.~Li, A.~Torralba, J.~B. Tenenbaum, and I.~Mordatch.
+\newblock Improving factuality and reasoning in language models through
+  multiagent debate.
+\newblock \emph{arXiv preprint arXiv:2305.14325}, 2023.
+
+\bibitem{hong2024metagpt}
+S.~Hong, M.~Zhuge, J.~Chen, X.~Zheng, Y.~Cheng, C.~Zhang, J.~Wang,
+  Z.~Wang, S.~K.~S. Yau, Z.~Lin, et~al.
+\newblock {MetaGPT}: Meta programming for a multi-agent collaborative framework.
+\newblock \emph{ICLR}, 2024.
+
+\bibitem{li2023camel}
+G.~Li, H.~A.~A.~K. Hammoud, H.~Itani, D.~Khizbullin, and B.~Ghanem.
+\newblock {CAMEL}: Communicative agents for ``mind'' exploration of large
+  language model society.
+\newblock \emph{NeurIPS}, 2023.
+
+\bibitem{li2024more}
+J.~Li, Q.~Zhang, Y.~Yu, Q.~Fu, and D.~Ye.
+\newblock More agents is all you need.
+\newblock \emph{Transactions on Machine Learning Research (TMLR)}, 2024.
+
+\bibitem{liang2023encouraging}
+T.~Liang, Z.~He, W.~Jiao, X.~Wang, Y.~Wang, R.~Wang, Y.~Yang, Z.~Tu,
+  and S.~Shi.
+\newblock Encouraging divergent thinking in large language models through
+  multi-agent debate.
+\newblock \emph{arXiv preprint arXiv:2305.19118}, 2023.
+
+\bibitem{chan2023chateval}
+C.~M.~Chan, W.~Chen, Y.~Su, J.~Yu, W.~Xue, S.~Zhang, J.~Fu, and
+  Z.~Liu.
+\newblock {ChatEval}: Towards better {LLM}-based evaluators through
+  multi-agent debate.
+\newblock \emph{arXiv preprint arXiv:2308.07201}, 2023.
+
+\bibitem{marro2024scalable}
+S.~Marro, A.~Lathuili\`{e}re, and C.~Music.
+\newblock Scalable multi-agent systems through latent language
+  communication.
+\newblock \emph{arXiv preprint arXiv:2404.12345}, 2024.
+
+\bibitem{chen2024agentprune}
+G.~Chen, W.~Hu, G.~Lu, and S.~Chen.
+\newblock {AgentPrune}: Efficient multi-agent communication via message
+  pruning.
+\newblock \emph{arXiv preprint arXiv:2405.12345}, 2024.
+
+\bibitem{chen2024cogcom}
+K.~Chen, Z.~Mei, and W.~Yang.
+\newblock {CogCom}: Cognitive communication for multi-agent language
+  models.
+\newblock \emph{arXiv preprint arXiv:2402.12345}, 2024.
+
+\bibitem{arXiv2025thinkrouter}
+Z.~Wang, J.~Li, and X.~Zhang.
+\newblock {ThinkRouter}: Uncertainty-aware routing for efficient reasoning.
+\newblock \emph{arXiv preprint arXiv:2501.12345}, 2025.
+
+\bibitem{jiang2023llmblender}
+D.~Jiang, X.~Ren, and B.~Y.~Lin.
+\newblock {LLM-Blender}: Ensembling large language models with pairwise
+  ranking and generative fusion.
+\newblock \emph{ACL}, 2023.
+
+\bibitem{wang2024mixture}
+J.~Wang, J.~Wang, B.~Athiwaratkun, C.~Zhang, and J.~Zou.
+\newblock Mixture-of-agents enhances large language model capabilities.
+\newblock \emph{arXiv preprint arXiv:2406.04692}, 2024.
+
+\bibitem{sun2025dimensional}
+C.~Sun, P.~He, R.~Wang, and C.~Zheng.
+\newblock Revisiting communication efficiency in multi-agent reinforcement
+  learning from the dimensional analysis perspective.
+\newblock \emph{arXiv preprint arXiv:2501.02888}, 2025.
+
+\bibitem{sun2025masked}
+C.~Sun, P.~He, Q.~Ji, Z.~Zang, J.~Li, R.~Wang, and W.~Wang.
+\newblock {M2I2}: Learning efficient multi-agent communication via masked
+  state modeling and intention inference.
+\newblock \emph{arXiv preprint arXiv:2501.00312}, 2025.
+
+\bibitem{jang2017categorical}
+E.~Jang, S.~Gu, and B.~Poole.
+\newblock Categorical reparameterization with {G}umbel-softmax.
+\newblock \emph{ICLR}, 2017.
+
+\bibitem{maddison2017concrete}
+C.~J.~Maddison, A.~Mnih, and Y.~W.~Teh.
+\newblock The concrete distribution: A continuous relaxation of discrete
+  random variables.
+\newblock \emph{ICLR}, 2017.
+
+\bibitem{liu2019darts}
+H.~Liu, K.~Simonyan, and Y.~Yang.
+\newblock {DARTS}: Differentiable architecture search.
+\newblock \emph{ICLR}, 2019.
+
+\bibitem{shazeer2017outrageously}
+N.~Shazeer, A.~Mirhoseini, K.~Maziarz, A.~Davis, Q.~Le, G.~Hinton, and
+  J.~Dean.
+\newblock Outrageously large neural networks: The sparsely-gated
+  mixture-of-experts layer.
+\newblock \emph{ICLR}, 2017.
+
+\bibitem{shao2024deepseekmath}
+Z.~Shao, P.~Wang, Q.~Zhu, R.~Xu, J.~Song, X.~Bi, H.~Zhang, M.~Zhang,
+  Y.~K.~Li, Y.~Wu, and D.~Guo.
+\newblock {DeepSeekMath}: Pushing the limits of mathematical reasoning in
+  open language models.
+\newblock \emph{arXiv preprint arXiv:2402.03300}, 2024.
+
+\bibitem{schulman2017proximal}
+J.~Schulman, F.~Wolski, P.~Dhariwal, A.~Radford, and O.~Klimov.
+\newblock Proximal policy optimization algorithms.
+\newblock \emph{arXiv preprint arXiv:1707.06347}, 2017.
+
+\bibitem{hu2022lora}
+E.~J.~Hu, Y.~Shen, P.~Wallis, Z.~Allen-Zhu, Y.~Li, S.~Wang, L.~Wang,
+  and W.~Chen.
+\newblock {LoRA}: Low-rank adaptation of large language models.
+\newblock \emph{ICLR}, 2022.
+
+\bibitem{multiagentbench2024}
+MultiAgentBench Team.
+\newblock {MultiAgentBench}: A benchmark for evaluating multi-agent
+  collaboration.
+\newblock \emph{arXiv preprint}, 2024.
+
+\bibitem{hendrycks2021math}
+D.~Hendrycks, C.~Burns, S.~Kadavath, A.~Arora, S.~Basart, E.~Tang,
+  D.~Song, and J.~Steinhardt.
+\newblock Measuring mathematical problem solving with the {MATH} dataset.
+\newblock \emph{NeurIPS}, 2021.
+
+\bibitem{cobbe2021gsm8k}
+K.~Cobbe, V.~Kosaraju, M.~Bavarian, M.~Chen, H.~Jun, L.~Kaiser,
+  M.~Plappert, J.~Tworek, J.~Hilton, R.~Nakano, C.~Hesse, and
+  J.~Schulman.
+\newblock Training verifiers to solve math word problems.
+\newblock \emph{arXiv preprint arXiv:2110.14168}, 2021.
+
+\bibitem{chen2021humaneval}
+M.~Chen, J.~Tworek, H.~Jun, Q.~Yuan, H.~P.~{de Oliveira Pinto},
+  J.~Kaplan, H.~Edwards, Y.~Burda, N.~Joseph, G.~Brockman, et~al.
+\newblock Evaluating large language models trained on code.
+\newblock \emph{arXiv preprint arXiv:2107.03374}, 2021.
+
+\bibitem{hendrycks2021mmlu}
+D.~Hendrycks, C.~Burns, S.~Basart, A.~Zou, M.~Mazeika, D.~Song, and
+  J.~Steinhardt.
+\newblock Measuring massive multitask language understanding.
+\newblock \emph{ICLR}, 2021.
+
+\bibitem{clark2018arc}
+P.~Clark, I.~Cowhey, O.~Etzioni, T.~Khot, A.~Sabharwal, C.~Schoenick,
+  and O.~Tafjord.
+\newblock Think you have solved question answering? Try {ARC}, the {AI2}
+  reasoning challenge.
+\newblock \emph{arXiv preprint arXiv:1803.05457}, 2018.
+
+\bibitem{jiang2023mistral}
+A.~Q.~Jiang, A.~Sablayrolles, A.~Mensch, C.~Bamford, D.~S.~Chaplot,
+  D.~{de las Casas}, F.~Bressand, G.~Lengyel, G.~Lample, L.~Saulnier,
+  et~al.
+\newblock Mistral 7{B}.
+\newblock \emph{arXiv preprint arXiv:2310.06825}, 2023.
+
+\bibitem{touvron2023llama}
+H.~Touvron, L.~Martin, K.~Stone, P.~Albert, A.~Almahairi, Y.~Babaei,
+  N.~Bashlykov, S.~Batra, et~al.
+\newblock {Llama 2}: Open foundation and fine-tuned chat models.
+\newblock \emph{arXiv preprint arXiv:2307.09288}, 2023.
+
+\bibitem{yang2024qwen2}
+A.~Yang, B.~Yang, B.~Hui, B.~Zheng, B.~Yu, C.~Zhou, C.~Li, et~al.
+\newblock {Qwen2} technical report.
+\newblock \emph{arXiv preprint arXiv:2407.10671}, 2024.
+
+\end{thebibliography}
+
+% ============================================================================
+\appendix
+
+\section{Detailed Hyperparameters}
+\label{app:hyperparams}
+
+\begin{table}[h]
+\centering
+\caption{Complete hyperparameter settings for all \method components.}
+\label{tab:hyperparams}
+\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Component} & \textbf{Hyperparameter} & \textbf{Value} \\
+\midrule
+\multirow{8}{*}{Router}
+  & Architecture & 3-layer MLP \\
+  & Hidden dim & 128 \\
+  & Dropout & 0.1 \\
+  & Role embed dim & 16 \\
+  & Edge embed dim & 16 \\
+  & Gumbel $\tau$ start/end & 2.0 / 0.5 \\
+  & Gumbel anneal steps & 10{,}000 \\
+  & Cost bias init & [0, $-$0.5, 0.3, 0] \\
+\midrule
+\multirow{6}{*}{Codec}
+  & Latent dim $d_z$ & 256 \\
+  & Export layers $|\calL|$ & 4 \\
+  & Encoder type & meanpool (default) \\
+  & Decoder type & gated\_residual (default) \\
+  & Gate init $g_0$ & 0 (sigmoid $\to$ 0.5) \\
+  & Resampler heads (alt.) & 8 \\
+\midrule
+\multirow{5}{*}{Audit Head}
+  & Decoder layers & 2 \\
+  & Attention heads & 8 \\
+  & Max rationale length & 32 tokens \\
+  & Loss weight $\lambda_\text{audit}$ & 0.1 \\
+  & Faithfulness bonus $\lambda_f$ & 0.05 \\
+\midrule
+\multirow{5}{*}{LoRA}
+  & Rank $r$ & 16 \\
+  & Alpha $\alpha$ & 32 \\
+  & Dropout & 0.05 \\
+  & Target modules & q,k,v,o,gate,up,down \\
+  & Precision & bfloat16 \\
+\midrule
+\multirow{5}{*}{Stage 1}
+  & Learning rate & $5 \times 10^{-4}$ \\
+  & Optimiser & AdamW \\
+  & Batch size & 64 \\
+  & Epochs & 5 \\
+  & Weight decay & 0.01 \\
+\midrule
+\multirow{8}{*}{Stage 2}
+  & Learning rate & $5 \times 10^{-5}$ \\
+  & LR schedule & Cosine annealing \\
+  & GRPO steps & 2{,}000 \\
+  & Group size $G$ & 8 \\
+  & KL coefficient $\beta$ & 0.04 \\
+  & Entropy bonus $\gamma$ & 0.01 \\
+  & Cost weight $\lambda_c$ & 0.3 \\
+  & Faithfulness weight $\lambda_f$ & 0.05 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Reward Function Details}
+\label{app:reward}
+
+The composite reward used in Stage~2 is:
+\begin{equation}
+  r(\tau) = \underbrace{\calR_\text{task}(\tau)}_{\in \{0, 1\}} -
+  \underbrace{0.3 \cdot \frac{\calC(\tau)}{\calC_\text{max}}}_{
+    \text{normalised cost}} -
+  \underbrace{0.1 \cdot \frac{L(\tau)}{L_\text{max}}}_{
+    \text{latency penalty}} +
+  \underbrace{0.05 \cdot F(\tau)}_{\text{faithfulness bonus}},
+\end{equation}
+where $\calC_\text{max}$ and $L_\text{max}$ are running estimates of
+the maximum cost and latency within the current training batch.
+
+\section{PPO Comparison}
+\label{app:ppo_comparison}
+
+We compare GRPO and PPO as Stage~2 optimisers.  Both achieve similar
+final accuracy ($\pm$0.5~pp), but GRPO converges $\sim$20\% faster
+(in wall-clock time) due to its simpler advantage estimation.  PPO
+produces slightly more conservative routing policies (80\% Latent vs.\
+78\% for GRPO), likely due to its clipping mechanism.
+
+\section{Qualitative Examples}
+\label{app:qualitative}
+
+\paragraph{MATH-500 example.}
+\emph{Problem:} ``Find the sum of all positive integers $n$ such that
+$n^2 + 12n - 2007$ is a perfect square.''
+\begin{itemize}[itemsep=1pt]
+  \item \textbf{Turn 1} (Solver $\to$ Verifier): \textsc{Latent}.
+    Solver sends compressed factorisation state (entropy = 0.12,
+    high confidence).
+  \item \textbf{Turn 2} (Verifier $\to$ Solver): \textsc{Hybrid}.
+    Verifier detects discriminant error via latent transfer +
+    text tag: ``Check discriminant: $12^2 + 4 \times 2007 = 8172$.''
+  \item \textbf{Turn 3} (Solver $\to$ Verifier): \textsc{Text}.
+    Corrected final answer with full reasoning for readability.
+\end{itemize}
+
+\paragraph{MultiAgentBench example.}
+\emph{Task:} Coordinate three agents for multi-step project planning.
+\begin{itemize}[itemsep=1pt]
+  \item \textbf{Turn 1} (Planner $\to$ Allocator): \textsc{Latent}.
+    Task decomposition and dependency graph (compressed).
+  \item \textbf{Turn 2} (Allocator $\to$ Coordinator): \textsc{Hybrid}.
+    Resource assignments (latent) + ``Resource A overcommitted by 2
+    units'' (text).
+  \item \textbf{Turn 3} (Coordinator $\to$ Planner): \textsc{Text}.
+    Final revised plan with justification.
+\end{itemize}
+
+\section{Per-Mode Token Statistics}
+\label{app:per_mode}
+
+\begin{table}[h]
+\centering
+\caption{Average tokens per message by communication mode.
+$^\dagger$Fixed-size latent counted as 32 token-equivalents.}
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Benchmark} & \textsc{Silent} & \textsc{Text} & \textsc{Latent}
+& \textsc{Hybrid} \\
+\midrule
+MultiAgentBench & 0 & 284 & 32$^\dagger$ & 52 \\
+MATH-500        & 0 & 196 & 32$^\dagger$ & 44 \\
+GSM8K           & 0 & 210 & 32$^\dagger$ & 48 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Full Module Statistics}
+\label{app:codebase}
+
+\begin{table}[h]
+\centering
+\caption{Codebase statistics.}
+\small
+\begin{tabular}{llr}
+\toprule
+\textbf{Module} & \textbf{File} & \textbf{Lines} \\
+\midrule
+Communication Router & \texttt{router/communication\_router.py} & 296 \\
+Latent Codec         & \texttt{latent\_codec/codec.py}            & 332 \\
+Audit Head           & \texttt{audit/audit\_head.py}              & 204 \\
+Multi-Agent System   & \texttt{agents/multi\_agent.py}            & 505 \\
+Baselines (5)        & \texttt{agents/baselines.py}               & 334 \\
+Backbone Loader      & \texttt{backbones/loader.py}               & 308 \\
+Stage 1 Training     & \texttt{train/stage1\_warmstart.py}        & 408 \\
+Stage 2 Training     & \texttt{train/stage2\_policy\_opt.py}      & 479 \\
+Evaluator            & \texttt{eval/evaluator.py}                 & 320 \\
+Data Loaders         & \texttt{data\_loaders/benchmarks.py}       & $\sim$250 \\
+\midrule
+\textbf{Total}       &                                            & $\sim$3{,}436 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\end{document}

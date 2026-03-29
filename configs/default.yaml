@@ -1,0 +1,134 @@
+# ===========================================================================
+# DEGLC++ Main Configuration
+# ===========================================================================
+# Default settings for the full DEGLC++ system
+# Override via CLI: python scripts/run_train.py --config configs/default.yaml
+
+# Backbone
+backbone:
+  model_key: "llama-3.1-8b"
+  dtype: "bfloat16"
+  load_in_4bit: false
+  use_gradient_checkpointing: true
+  use_lora: true
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+  export_layers: [8, 16, 24, 31]
+  attn_implementation: "flash_attention_2"
+  max_length: 4096
+
+# Multi-agent system
+multi_agent:
+  num_agents: 3
+  shared_backbone: true
+  max_turns: 5
+  total_token_budget: 4096
+  role_names: ["lead", "critic", "synthesizer"]
+  system_prompts:
+    - "You are the lead agent. Propose solutions and coordinate the team."
+    - "You are the critic agent. Identify flaws and suggest improvements."
+    - "You are the synthesizer agent. Combine insights into a final answer."
+
+# Communication router
+router:
+  hidden_dim: 128
+  num_features: 9
+  num_modes: 4
+  num_roles: 8
+  role_embed_dim: 16
+  num_layers: 3
+  dropout: 0.1
+  temperature: 1.0
+  use_gumbel: true
+  gumbel_hard: true
+  gumbel_tau_start: 2.0
+  gumbel_tau_end: 0.5
+  gumbel_anneal_steps: 10000
+  per_edge: true
+  edge_embed_dim: 16
+  max_agents: 8
+
+# Latent codec
+codec:
+  latent_dim: 256
+  num_export_layers: 4
+  encoder_type: "meanpool"
+  decoder_type: "gated_residual"
+  num_queries: 8
+  num_resampler_heads: 8
+  resampler_layers: 2
+  num_cross_attn_heads: 8
+  mlp_hidden_mult: 2
+  dropout: 0.1
+  variable_size: false
+
+# Audit head
+audit:
+  latent_dim: 256
+  max_audit_tokens: 32
+  num_layers: 2
+  num_heads: 8
+  dropout: 0.1
+  audit_loss_weight: 0.1
+  faithfulness_bonus: 0.05
+
+# Stage 1 training
+stage1:
+  learning_rate: 1.0e-4
+  weight_decay: 0.01
+  batch_size: 32
+  num_epochs: 5
+  warmup_steps: 500
+  max_grad_norm: 1.0
+  router_loss_weight: 1.0
+  codec_loss_weight: 0.5
+  audit_loss_weight: 0.1
+  save_dir: "outputs/training/stage1"
+  seed: 42
+  bf16: true
+
+# Stage 2 training
+stage2:
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  batch_size: 8
+  num_iterations: 1000
+  rollouts_per_iteration: 16
+  algorithm: "grpo"
+  clip_epsilon: 0.2
+  gamma: 0.99
+  gae_lambda: 0.95
+  entropy_coeff: 0.01
+  grpo_group_size: 4
+  grpo_kl_coeff: 0.04
+  reward_comm_weight: 0.3
+  reward_latency_weight: 0.1
+  reward_faithfulness_weight: 0.05
+  save_dir: "outputs/training/stage2"
+  seed: 42
+  bf16: true
+
+# Evaluation
+eval:
+  benchmarks: ["multiagentbench", "livecodebench", "math500"]
+  max_samples_per_benchmark: 500
+  max_new_tokens: 512
+  max_turns: 5
+  output_dir: "outputs/eval"
+  seed: 42
+  batch_size: 1
+
+# Reward
+reward:
+  comm_weight: 0.3
+  latency_weight: 0.1
+  faithfulness_weight: 0.05

@@ -1,0 +1,38 @@
+# ===========================================================================
+# DEGLC++ Full Evaluation Configuration
+# ===========================================================================
+
+backbone:
+  model_key: "llama-3.1-8b"
+  dtype: "bfloat16"
+  use_gradient_checkpointing: false
+  use_lora: true
+  lora_r: 16
+  lora_alpha: 32
+  max_length: 4096
+
+multi_agent:
+  num_agents: 3
+  shared_backbone: true
+  max_turns: 5
+  total_token_budget: 4096
+
+eval:
+  benchmarks: ["multiagentbench", "livecodebench", "math500"]
+  max_samples_per_benchmark: 500
+  max_new_tokens: 512
+  max_turns: 5
+  output_dir: "outputs/eval/full"
+  seed: 42
+  batch_size: 1
+
+# Models to evaluate
+models:
+  - name: "deglc_pp"
+    type: "full"
+    checkpoint: "outputs/training/stage2/checkpoint_best"
+
+# Cross-backbone evaluation
+cross_backbone:
+  enabled: true
+  backbones: ["llama-3.1-8b", "qwen-2.5-7b"]

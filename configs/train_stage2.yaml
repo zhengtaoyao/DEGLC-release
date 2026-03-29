@@ -1,0 +1,43 @@
+# ===========================================================================
+# DEGLC++ Training Stage 2: Online Policy Optimization
+# ===========================================================================
+
+backbone:
+  model_key: "llama-3.1-8b"
+  dtype: "bfloat16"
+  use_gradient_checkpointing: true
+  use_lora: true
+  lora_r: 16
+  lora_alpha: 32
+  max_length: 4096
+
+multi_agent:
+  num_agents: 3
+  shared_backbone: true
+  max_turns: 5
+  total_token_budget: 4096
+
+stage2:
+  learning_rate: 5.0e-5
+  weight_decay: 0.01
+  batch_size: 8
+  num_iterations: 1000
+  rollouts_per_iteration: 16
+  algorithm: "grpo"
+  clip_epsilon: 0.2
+  gamma: 0.99
+  gae_lambda: 0.95
+  entropy_coeff: 0.01
+  grpo_group_size: 4
+  grpo_kl_coeff: 0.04
+  reward_comm_weight: 0.3
+  reward_latency_weight: 0.1
+  reward_faithfulness_weight: 0.05
+  save_dir: "outputs/training/stage2"
+  save_every_iters: 100
+  log_every_iters: 10
+  seed: 42
+  bf16: true
+
+# Load Stage 1 checkpoint
+stage1_checkpoint: "outputs/training/stage1/checkpoint_best"

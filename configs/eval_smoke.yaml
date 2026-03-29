@@ -1,0 +1,55 @@
+# ===========================================================================
+# DEGLC++ Smoke Test Configuration
+# ===========================================================================
+# Minimal configuration for fast validation of the pipeline.
+
+backbone:
+  model_key: "llama-3.1-8b"
+  dtype: "bfloat16"
+  load_in_4bit: true
+  use_gradient_checkpointing: true
+  use_lora: true
+  lora_r: 8
+  lora_alpha: 16
+  max_length: 1024
+
+multi_agent:
+  num_agents: 2
+  shared_backbone: true
+  max_turns: 2
+  total_token_budget: 512
+
+router:
+  hidden_dim: 64
+  num_layers: 2
+  dropout: 0.1
+  gumbel_anneal_steps: 100
+
+codec:
+  latent_dim: 128
+  num_export_layers: 2
+  encoder_type: "meanpool"
+  decoder_type: "gated_residual"
+
+audit:
+  latent_dim: 128
+  max_audit_tokens: 16
+  num_layers: 1
+
+stage1:
+  batch_size: 8
+  num_epochs: 1
+  save_dir: "outputs/training/smoke_stage1"
+
+stage2:
+  batch_size: 4
+  num_iterations: 10
+  rollouts_per_iteration: 8
+  save_dir: "outputs/training/smoke_stage2"
+
+eval:
+  benchmarks: ["math500"]
+  max_samples_per_benchmark: 10
+  max_new_tokens: 128
+  max_turns: 2
+  output_dir: "outputs/eval/smoke"

@@ -1,0 +1,43 @@
+# Byte-compiled / optimised
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Outputs (generated during training / evaluation)
+outputs/
+*.log
+
+# Data cache
+.cache/
+*.cache
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Weights & checkpoints
+*.pt
+*.pth
+*.bin
+*.safetensors
+checkpoints/
+
+# W&B
+wandb/
